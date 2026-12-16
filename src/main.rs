@@ -7,6 +7,7 @@
 mod audio;
 mod constants;
 mod course;
+mod decor;
 mod physics;
 mod render;
 mod save;
@@ -104,6 +105,11 @@ pub struct Game {
     pub callouts: Vec<Callout>,
     pub shake: f32,
     pub bumper_anim: Vec<f32>,
+    pub mover_anim: Vec<f32>,
+    /// Swing amount (0..1) of each one-way gate flap.
+    pub gate_anim: Vec<f32>,
+    /// Glow of portal archways after a teleport.
+    pub portal_flash: f32,
     pub flag_alpha: f32,
 
     pub new_best_hole: bool,
@@ -125,6 +131,8 @@ impl Game {
         let n = courses.len();
         let tee = courses[0].tee;
         let bumpers = courses[0].bumpers.len();
+        let movers = courses[0].movers.len();
+        let gates = courses[0].gates.len();
         Game {
             state: GameState::Title,
             overlay: Overlay::None,
@@ -152,6 +160,9 @@ impl Game {
             callouts: Vec::new(),
             shake: 0.0,
             bumper_anim: vec![0.0; bumpers],
+            mover_anim: vec![0.0; movers],
+            gate_anim: vec![0.0; gates],
+            portal_flash: 0.0,
             flag_alpha: 1.0,
             new_best_hole: false,
             new_best_total: false,
@@ -186,6 +197,9 @@ impl Game {
         self.prev_shot = None;
         self.trail.clear();
         self.bumper_anim = vec![0.0; self.courses[self.hole].bumpers.len()];
+        self.mover_anim = vec![0.0; self.courses[self.hole].movers.len()];
+        self.gate_anim = vec![0.0; self.courses[self.hole].gates.len()];
+        self.portal_flash = 0.0;
         self.callouts.clear();
         self.new_best_hole = false;
         self.flag_alpha = 1.0;
@@ -280,8 +294,9 @@ impl Game {
                 PhysEvent::WallHit { speed, .. } | PhysEvent::ObstacleHit { speed, .. } => {
                     self.audio.play(Sfx::Knock, vol * (speed / MAX_POWER).clamp(0.12, 1.0));
                 }
-                PhysEvent::BumperHit { index, pos, normal, speed } => {
-                    if let Some(a) = self.bumper_anim.get_mut(index) {
+                PhysEvent::BumperHit { index, pos, normal, speed } | PhysEvent::MoverHit { index, pos, normal, speed } => {
+                    let anims = if matches!(ev, PhysEvent::MoverHit { .. }) { &mut self.mover_anim } else { &mut self.bumper_anim };
+                    if let Some(a) = anims.get_mut(index) {
                         *a = 1.0;
                     }
                     for _ in 0..12 {
@@ -328,6 +343,32 @@ impl Game {
                     if !demo {
                         self.strokes[self.hole] += 1;
                         self.callout("+1 WATER", pos - vec2(0.0, 22.0), hex(WATER_RIPPLE));
+                    }
+                }
+                PhysEvent::GateSwing { index } => {
+                    if let Some(a) = self.gate_anim.get_mut(index) {
+                        if *a < 0.5 {
+                            self.audio.play(Sfx::Flap, vol * 0.8);
+                        }
+                        *a = 1.0;
+                    }
+                }
+                PhysEvent::Teleport { from, to } => {
+                    self.audio.play(Sfx::Warp, vol * 0.9);
+                    self.portal_flash = 1.0;
+                    self.trail.clear();
+                    for at in [from, to] {
+                        for k in 0..2 {
+                            self.spawn(ParticleKind::Ring, at, Vec2::ZERO, 0.5 + k as f32 * 0.2, 8.0 + k as f32 * 6.0, hex(PORTAL_STONE));
+                        }
+                        for _ in 0..14 {
+                            let a = rand::gen_range(0.0, std::f32::consts::TAU);
+                            let sp = rand::gen_range(40.0, 140.0);
+                            self.spawn(ParticleKind::Spark, at, vec2(a.cos(), a.sin()) * sp, rand::gen_range(0.3, 0.6), 2.0, hex(BUMPER_HIGHLIGHT));
+                        }
+                    }
+                    if !demo {
+                        self.callout("WHOOSH!", to - vec2(0.0, 30.0), hex(BUMPER_HIGHLIGHT));
                     }
                 }
                 PhysEvent::CupLip { .. } => {
@@ -441,12 +482,13 @@ impl Game {
         }
         self.demo_wait -= dt;
         if self.demo_wait <= 0.0 {
-            let c = self.course();
-            let dir = (c.cup - self.ball.pos).normalize_or_zero();
-            let ang = rand::gen_range(-0.035f32, 0.035);
+            let (dir, dist) = demo_aim(self.course(), self.ball.pos, self.time);
+            let ang = rand::gen_range(-0.03f32, 0.03);
             let (s, co) = ang.sin_cos();
             let d = vec2(dir.x * co - dir.y * s, dir.x * s + dir.y * co);
-            let power = rand::gen_range(11.0, MAX_POWER);
+            // Enough pace to roll a little past the target (turf decay), with some variety.
+            let power = ((dist + 40.0) * (1.0 - FRICTION_TURF) + STOP_THRESHOLD) * rand::gen_range(1.0, 1.25);
+            let power = power.clamp(3.0, MAX_POWER);
             self.ball.last_safe_pos = self.ball.pos;
             self.ball.vel = d * power;
             self.ball.wall_hits = 0;
@@ -490,9 +532,13 @@ impl Game {
         // Effects.
         self.pop_timer = (self.pop_timer + dt).min(1.0);
         self.shake = (self.shake - dt).max(0.0);
-        for a in &mut self.bumper_anim {
+        for a in self.bumper_anim.iter_mut().chain(self.mover_anim.iter_mut()) {
             *a = (*a - dt * 5.0).max(0.0);
         }
+        for a in &mut self.gate_anim {
+            *a = (*a - dt * 2.2).max(0.0);
+        }
+        self.portal_flash = (self.portal_flash - dt * 1.5).max(0.0);
         for p in &mut self.particles {
             p.life -= dt;
             p.pos += p.vel * dt;
@@ -681,6 +727,39 @@ impl Game {
         self.state = GameState::Moving;
         self.audio.play(Sfx::Putt, 0.35 + 0.65 * ratio);
     }
+}
+
+/// Demo-ball aiming: the furthest route waypoint with a clear line of sight (falls back to the
+/// nearest one). Returns (direction, distance).
+fn demo_aim(c: &Course, from: Vec2, t: f32) -> (Vec2, f32) {
+    if c.route.is_empty() {
+        let to = c.cup - from;
+        return (to.normalize_or_zero(), to.length());
+    }
+    // Start from the waypoint closest to the ball so a ball that already progressed keeps going.
+    let start = c
+        .route
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let next = if c.route[start].distance(from) < 30.0 { (start + 1).min(c.route.len() - 1) } else { start };
+    let mut target = c.route[next];
+    for &wp in c.route.iter().skip(start) {
+        let to = wp - from;
+        let len = to.length();
+        if len < 1.0 {
+            continue;
+        }
+        let blocked = physics::circle_cast(c, t, from, to, len).is_some() || c.in_water(from.lerp(wp, 0.5));
+        if blocked {
+            break;
+        }
+        target = wp;
+    }
+    let to = target - from;
+    (to.normalize_or_zero(), to.length())
 }
 
 /// Converts a drag into a shot. Shot vector = drag_start - drag_current, clamped to

@@ -166,6 +166,39 @@ pub fn synth_tick() -> Vec<f32> {
     normalize(out, 0.5)
 }
 
+/// Portal shimmer: rising glissando with a soft chorus.
+pub fn synth_warp() -> Vec<f32> {
+    let n = samples_for(0.45);
+    let tau = std::f32::consts::TAU;
+    let (mut p1, mut p2) = (0.0f32, 0.0f32);
+    let out = (0..n)
+        .map(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let f = 300.0 + 1500.0 * (t / 0.45).powf(1.6);
+            p1 += tau * f / SAMPLE_RATE as f32;
+            p2 += tau * f * 1.503 / SAMPLE_RATE as f32;
+            let env = (t * 80.0).min(1.0) * (1.0 - t / 0.45).max(0.0);
+            (p1.sin() + p2.sin() * 0.4 + (p1 * 2.0).sin() * 0.15) * env
+        })
+        .collect();
+    normalize(out, 0.6)
+}
+
+/// Wooden flap swinging on its hinge.
+pub fn synth_flap() -> Vec<f32> {
+    let n = samples_for(0.12);
+    let mut noise = Noise(0xF1A9);
+    let tau = std::f32::consts::TAU;
+    let out = (0..n)
+        .map(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let tone = (tau * 210.0 * t).sin() * (-t * 30.0).exp() + (tau * 470.0 * t).sin() * 0.4 * (-t * 45.0).exp();
+            tone + noise.next() * (-t * 120.0).exp() * 0.3
+        })
+        .collect();
+    normalize(out, 0.7)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sfx {
     Putt,
@@ -175,9 +208,11 @@ pub enum Sfx {
     Clack,
     HoleArpeggio,
     Tick,
+    Warp,
+    Flap,
 }
 
-const SFX_COUNT: usize = 7;
+const SFX_COUNT: usize = 9;
 
 impl Sfx {
     fn index(self) -> usize {
@@ -189,6 +224,8 @@ impl Sfx {
             Sfx::Clack => 4,
             Sfx::HoleArpeggio => 5,
             Sfx::Tick => 6,
+            Sfx::Warp => 7,
+            Sfx::Flap => 8,
         }
     }
 
@@ -197,6 +234,7 @@ impl Sfx {
         match self {
             Sfx::Knock | Sfx::Chime | Sfx::Clack => Duration::from_millis(45),
             Sfx::Tick => Duration::from_millis(20),
+            Sfx::Flap => Duration::from_millis(250),
             _ => Duration::from_millis(0),
         }
     }
@@ -239,6 +277,8 @@ impl SoundEngine {
             synth_clack(),
             synth_hole_arpeggio(),
             synth_tick(),
+            synth_warp(),
+            synth_flap(),
         ];
         let buffers = raw.into_iter().map(|v| SamplesBuffer::new(channels, rate, v)).collect();
         SoundEngine { sink, buffers, last_played: [None; SFX_COUNT], muted: false }
@@ -285,7 +325,7 @@ mod tests {
 
     #[test]
     fn synths_are_finite_and_bounded() {
-        for v in [synth_putt(), synth_knock(), synth_chime(), synth_splash(), synth_clack(), synth_hole_arpeggio(), synth_tick()] {
+        for v in [synth_putt(), synth_knock(), synth_chime(), synth_splash(), synth_clack(), synth_hole_arpeggio(), synth_tick(), synth_warp(), synth_flap()] {
             assert!(!v.is_empty());
             assert!(v.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         }

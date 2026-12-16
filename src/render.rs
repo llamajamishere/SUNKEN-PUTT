@@ -1,13 +1,16 @@
 //! Rendering in the exact 9-layer order inside a letterboxed 960x600 logical space.
 //!
-//! 1 courtyard & turf  2 water + bridges  3 sand + boost pads  4 cup & flag
-//! 5 drop shadows  6 extruded walls (+ brass bumpers)  7 moving obstacles
-//! 8 trail, aiming aids, ball  9 particles, callouts, HUD, banners, menus
+//! 1 courtyard, railing, turf & set dressing  2 water + bridges
+//! 3 floor surfaces: sand, boost pads, glazed slopes, ice tiles, portal archways, mover tracks
+//! 4 cup & flag  5 drop shadows  6 extruded walls, marble blocks, brass bumpers
+//! 7 moving obstacles (sliders, windmills, oscillating bumpers, gate flaps)
+//! 8 trail, aiming aids, ball  9 ambient air, string lights, particles, callouts, HUD, menus
 
 use macroquad::prelude::*;
 
 use crate::constants::*;
-use crate::course::Course;
+use crate::course::{Block, Course, Gate, Portal, Slope};
+use crate::decor;
 use crate::physics;
 use crate::textures::draw_tiled;
 use crate::{Game, GameState, Overlay, ParticleKind};
@@ -225,7 +228,7 @@ pub fn draw_frame(g: &Game, vp: &Viewport) {
     let t = Text { scale: vp.scale };
     let c = g.course();
 
-    layer1_courtyard_turf(g, vp);
+    layer1_courtyard_turf(g, vp, c);
     layer2_water_bridges(g, c);
     layer3_sand_boost(g, c);
     layer4_cup_flag(g, c);
@@ -239,48 +242,40 @@ pub fn draw_frame(g: &Game, vp: &Viewport) {
 }
 
 // 1 ------------------------------------------------------------------------
-fn layer1_courtyard_turf(g: &Game, vp: &Viewport) {
-    // Terracotta courtyard surround with paving joints (fills letterbox too).
-    let vis = vp.visible_world();
-    draw_rectangle(vis.x, vis.y, vis.w, vis.h, hex(COURTYARD));
-    let joint = hex(COURTYARD_JOINT);
-    let tile = 48.0;
-    let mut x = (vis.x / tile).floor() * tile;
-    while x < vis.x + vis.w {
-        draw_line(x, vis.y, x, vis.y + vis.h, 2.0, joint);
-        x += tile;
-    }
-    let mut y = (vis.y / tile).floor() * tile;
-    let mut row = 0;
-    while y < vis.y + vis.h {
-        draw_line(vis.x, y, vis.x + vis.w, y, 2.0, joint);
-        // Offset half-tile accents.
-        if row % 2 == 0 {
-            let mut x2 = (vis.x / tile).floor() * tile + tile * 0.5;
-            while x2 < vis.x + vis.w {
-                draw_circle(x2, y + tile * 0.5, 2.0, Color::new(1.0, 0.9, 0.8, 0.12));
-                x2 += tile;
-            }
-        }
-        y += tile;
-        row += 1;
-    }
+fn layer1_courtyard_turf(g: &Game, vp: &Viewport, c: &Course) {
+    // Terracotta courtyard with azulejo inserts (fills the letterbox too), rooftop railing.
+    decor::draw_courtyard(vp.visible_world(), g.time);
+    decor::draw_railing();
+    // Mosaic border and planter fringe hugging the turf outline.
+    decor::draw_turf_border(&c.turf);
 
-    // Planter fringe and turf.
-    draw_rectangle(26.0, 26.0, 908.0, 548.0, hex(TURF_FRINGE));
-    draw_rectangle(40.0, 40.0, 880.0, 520.0, hex(TURF_PRIMARY));
+    // Turf with globally aligned mowing stripes, clipped to each turf rectangle.
     let stripe = hex(TURF_STRIPE);
     let w: f32 = 55.0;
-    let mut i = 0;
-    let mut sx = 40.0;
-    while sx < 920.0 {
-        if i % 2 == 1 {
-            draw_rectangle(sx, 40.0, w.min(920.0 - sx), 520.0, stripe);
+    for r in &c.turf {
+        draw_rectangle(r.x, r.y, r.w, r.h, hex(TURF_PRIMARY));
+        let first = ((r.x - 40.0) / w).floor() as i32;
+        let mut i = first;
+        loop {
+            let sx = 40.0 + i as f32 * w;
+            if sx >= r.x + r.w {
+                break;
+            }
+            if i.rem_euclid(2) == 1 {
+                let x0 = sx.max(r.x);
+                let x1 = (sx + w).min(r.x + r.w);
+                if x1 > x0 {
+                    draw_rectangle(x0, r.y, x1 - x0, r.h, stripe);
+                }
+            }
+            i += 1;
         }
-        sx += w;
-        i += 1;
+        draw_tiled(&g.tex.grass_grain, Rect::new(r.x, r.y, r.w, r.h), Vec2::ZERO, WHITE);
     }
-    draw_tiled(&g.tex.grass_grain, Rect::new(40.0, 40.0, 880.0, 520.0), Vec2::ZERO, WHITE);
+
+    // Set dressing (non-colliding) with its own soft shadows, all in the base layer.
+    decor::draw_decor_shadows(&c.decor);
+    decor::draw_decor(&c.decor, g.time);
 }
 
 // 2 ------------------------------------------------------------------------

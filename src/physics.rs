@@ -6,7 +6,7 @@
 use macroquad::prelude::*;
 
 use crate::constants::*;
-use crate::course::Course;
+use crate::course::{Block, Course, Gate};
 
 #[derive(Clone, Debug)]
 pub struct Ball {
@@ -19,6 +19,8 @@ pub struct Ball {
     pub in_boost: bool,
     /// Wall contacts during the current shot (used for the NICE BANK! callout).
     pub wall_hits: u32,
+    /// Seconds until portals can trigger again (prevents instant re-teleports).
+    pub portal_cooldown: f32,
 }
 
 impl Ball {
@@ -30,6 +32,7 @@ impl Ball {
             in_cup_zone: false,
             in_boost: false,
             wall_hits: 0,
+            portal_cooldown: 0.0,
         }
     }
 
@@ -48,6 +51,9 @@ pub enum PhysEvent {
     Boosting { pos: Vec2, dir: Vec2 },
     Water { pos: Vec2 },
     CupLip { pos: Vec2 },
+    MoverHit { index: usize, pos: Vec2, normal: Vec2, speed: f32 },
+    GateSwing { index: usize },
+    Teleport { from: Vec2, to: Vec2 },
     Holed,
 }
 
@@ -126,9 +132,49 @@ pub fn collide_capsule<F: Fn(Vec2) -> Vec2>(
     Some((q + n * r, n, impact))
 }
 
+/// Ball vs solid oriented block. Returns (contact point, normal, impact speed).
+pub fn collide_block(ball: &mut Ball, block: &Block, restitution: f32) -> Option<(Vec2, Vec2, f32)> {
+    let (q, n, sd) = block.closest(ball.pos);
+    if sd >= BALL_RADIUS {
+        return None;
+    }
+    ball.pos = q + n * BALL_RADIUS;
+    let vn = ball.vel.dot(n);
+    let mut impact = 0.0;
+    if vn < 0.0 {
+        ball.vel = (ball.vel - 2.0 * vn * n) * restitution;
+        impact = -vn;
+    }
+    Some((q, n, impact))
+}
+
+/// One-way gate: solid only for a ball on the downstream side (it can always pass along `allow`).
+/// Returns `Ok(hit)` when it acted as a wall, `Err(())` when the ball is swinging through it.
+fn collide_gate(ball: &mut Ball, g: &Gate) -> Result<Option<(Vec2, Vec2, f32)>, ()> {
+    let q = closest_point_on_segment(ball.pos, g.a, g.b);
+    if ball.pos.distance(q) >= BALL_RADIUS + GATE_HALF_THICK {
+        return Ok(None);
+    }
+    if (ball.pos - q).dot(g.allow) <= 0.0 {
+        // Upstream side: the flap swings open for the ball.
+        return Err(());
+    }
+    Ok(collide_capsule(ball, g.a, g.b, GATE_HALF_THICK, WALL_RESTITUTION, |_| Vec2::ZERO))
+}
+
+fn static_wall_pass(ball: &mut Ball, course: &Course) {
+    for w in &course.walls {
+        collide_capsule(ball, w.a, w.b, WALL_HALF_THICK, WALL_RESTITUTION, |_| Vec2::ZERO);
+    }
+    for b in &course.blocks {
+        collide_block(ball, b, WALL_RESTITUTION);
+    }
+}
+
 /// Advances the ball by one (sub-)step. Events are appended to `events`.
 pub fn step_ball(ball: &mut Ball, course: &Course, t: f32, dt: f32, events: &mut Vec<PhysEvent>) {
     let f = dt * 60.0;
+    ball.portal_cooldown = (ball.portal_cooldown - dt).max(0.0);
 
     // Surfaces (bridges take precedence over sand and water).
     let in_sand = course.in_sand(ball.pos);
@@ -149,7 +195,18 @@ pub fn step_ball(ball: &mut Ball, course: &Course, t: f32, dt: f32, events: &mut
     }
     ball.in_boost = boosting;
 
-    let friction = if in_sand { FRICTION_SAND } else { FRICTION_TURF };
+    // Glazed slopes push the ball downhill.
+    if let Some(s) = course.slope_at(ball.pos) {
+        ball.vel += s.dir * s.accel * f;
+    }
+
+    let friction = if in_sand {
+        FRICTION_SAND
+    } else if course.in_ice(ball.pos) {
+        FRICTION_ICE
+    } else {
+        FRICTION_TURF
+    };
     ball.vel *= friction.powf(f);
     ball.vel = clamp_speed(ball.vel);
 
@@ -167,6 +224,27 @@ pub fn step_ball(ball: &mut Ball, course: &Course, t: f32, dt: f32, events: &mut
         }
     }
 
+    // Marble deflector blocks.
+    for b in &course.blocks {
+        if let Some((p, _, impact)) = collide_block(ball, b, WALL_RESTITUTION) {
+            if impact > 0.05 {
+                ball.wall_hits += 1;
+                events.push(PhysEvent::WallHit { pos: p, speed: impact });
+            }
+        }
+    }
+
+    // One-way wooden flaps.
+    for (i, g) in course.gates.iter().enumerate() {
+        match collide_gate(ball, g) {
+            Ok(Some((p, _, impact))) if impact > 0.05 => {
+                events.push(PhysEvent::ObstacleHit { pos: p, speed: impact });
+            }
+            Ok(_) => {}
+            Err(()) => events.push(PhysEvent::GateSwing { index: i }),
+        }
+    }
+
     // Brass bumpers (springy).
     for (i, bm) in course.bumpers.iter().enumerate() {
         if let Some((p, n, impact)) =
@@ -175,6 +253,18 @@ pub fn step_ball(ball: &mut Ball, course: &Course, t: f32, dt: f32, events: &mut
             ball.vel = clamp_speed(ball.vel);
             if impact > 0.05 {
                 events.push(PhysEvent::BumperHit { index: i, pos: p, normal: n, speed: impact });
+            }
+        }
+    }
+
+    // Oscillating brass bumpers (springy, moving).
+    for (i, m) in course.movers.iter().enumerate() {
+        let mv = m.velocity(t);
+        let c = m.pos(t);
+        if let Some((p, n, impact)) = collide_capsule(ball, c, c, m.r, BUMPER_RESTITUTION, |_| mv) {
+            ball.vel = clamp_speed(ball.vel);
+            if impact > 0.05 {
+                events.push(PhysEvent::MoverHit { index: i, pos: p, normal: n, speed: impact });
             }
         }
     }
@@ -209,9 +299,21 @@ pub fn step_ball(ball: &mut Ball, course: &Course, t: f32, dt: f32, events: &mut
         }
     }
 
-    // Final safety pass on static walls so moving obstacles never pinch through.
-    for w in &course.walls {
-        collide_capsule(ball, w.a, w.b, WALL_HALF_THICK, WALL_RESTITUTION, |_| Vec2::ZERO);
+    // Final safety pass on static geometry so moving obstacles never pinch through.
+    static_wall_pass(ball, course);
+
+    // Portal archways (one-way, speed preserved, small minimum so the ball clears the exit).
+    if ball.portal_cooldown <= 0.0 {
+        if let Some(p) = course.portals.iter().find(|p| ball.pos.distance(p.entry) < PORTAL_RADIUS * 0.6) {
+            let from = ball.pos;
+            let speed = ball.speed().max(2.5);
+            ball.pos = p.exit;
+            ball.vel = p.exit_dir * speed;
+            ball.portal_cooldown = 0.4;
+            ball.in_cup_zone = false;
+            events.push(PhysEvent::Teleport { from, to: p.exit });
+            return;
+        }
     }
 
     // Water (bridges checked first inside `in_water`).
@@ -246,6 +348,13 @@ pub fn resolve_resting_contacts(ball: &mut Ball, course: &Course, t: f32) -> boo
             touched = true;
         }
     }
+    for m in &course.movers {
+        let mv = m.velocity(t);
+        let c = m.pos(t);
+        if collide_capsule(ball, c, c, m.r, BUMPER_RESTITUTION, |_| mv).is_some() {
+            touched = true;
+        }
+    }
     for m in &course.windmills {
         let omega = m.speed;
         let hub = m.pos;
@@ -259,11 +368,19 @@ pub fn resolve_resting_contacts(ball: &mut Ball, course: &Course, t: f32) -> boo
             }
         }
     }
+    // A resting ball on a slope starts rolling again unless it is pinned against geometry.
+    if let Some(s) = course.slope_at(ball.pos) {
+        let mut probe = ball.clone();
+        probe.pos += s.dir * 1.5;
+        static_wall_pass(&mut probe, course);
+        if (probe.pos - ball.pos).dot(s.dir) > 0.75 {
+            ball.vel += s.dir * s.accel;
+            touched = true;
+        }
+    }
     if touched {
         ball.vel = clamp_speed(ball.vel);
-        for w in &course.walls {
-            collide_capsule(ball, w.a, w.b, WALL_HALF_THICK, WALL_RESTITUTION, |_| Vec2::ZERO);
-        }
+        static_wall_pass(ball, course);
     }
     touched
 }
@@ -364,6 +481,23 @@ pub fn circle_cast(course: &Course, t: f32, origin: Vec2, dir: Vec2, max_dist: f
     for b in &course.bumpers {
         consider(ray_capsule(origin, d, b.pos, b.pos, b.r + BALL_RADIUS));
     }
+    for blk in &course.blocks {
+        // Minkowski sum of the box and the ball = four edge capsules of radius BALL_RADIUS.
+        let c = blk.corners();
+        for k in 0..4 {
+            consider(ray_capsule(origin, d, c[k], c[(k + 1) % 4], BALL_RADIUS));
+        }
+    }
+    for g in &course.gates {
+        // Only solid when travelling against the allowed direction.
+        if d.dot(g.allow) < 0.0 {
+            consider(ray_capsule(origin, d, g.a, g.b, GATE_HALF_THICK + BALL_RADIUS));
+        }
+    }
+    for m in &course.movers {
+        let c = m.pos(t);
+        consider(ray_capsule(origin, d, c, c, m.r + BALL_RADIUS));
+    }
     for s in &course.sliders {
         let (a, b, r) = s.capsule(t);
         consider(ray_capsule(origin, d, a, b, r + BALL_RADIUS));
@@ -411,38 +545,22 @@ pub fn preview_path(course: &Course, t: f32, origin: Vec2, dir: Vec2, length: f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::course::build_courses;
+    use crate::course::{build_courses, nav};
 
-    fn simulate_shot(course: &Course, dir: Vec2, power: f32) -> (bool, bool, Ball) {
-        let mut ball = Ball::new(course.tee);
-        ball.vel = dir.normalize() * power;
-        let mut t = 0.0;
-        let mut events = Vec::new();
-        let mut holed = false;
-        let mut water = false;
-        let mut elapsed = 0.0;
-        while elapsed < MAX_SHOT_TIME {
-            let n = sub_steps_for(ball.speed());
-            for _ in 0..n {
-                events.clear();
-                step_ball(&mut ball, course, t, FIXED_DT / n as f32, &mut events);
-                if events.contains(&PhysEvent::Holed) {
-                    holed = true;
-                }
-                if events.iter().any(|e| matches!(e, PhysEvent::Water { .. })) {
-                    water = true;
-                }
-                if holed || water {
-                    return (holed, water, ball);
-                }
-            }
-            t += FIXED_DT;
-            elapsed += FIXED_DT;
-            if ball.speed() < STOP_THRESHOLD {
-                break;
-            }
+    /// Plain 760 x 400 box (turf 100..860 x 100..500) for isolated obstacle tests.
+    fn test_box() -> Course {
+        Course::new("Test Box", 3, (200.0, 300.0), (700.0, 300.0), &[(100.0, 100.0, 760.0, 400.0)])
+    }
+
+    fn step_n(ball: &mut Ball, c: &Course, n: usize) -> Vec<PhysEvent> {
+        let mut all = Vec::new();
+        let mut ev = Vec::new();
+        for k in 0..n {
+            ev.clear();
+            step_ball(ball, c, k as f32 * FIXED_DT, FIXED_DT, &mut ev);
+            all.extend_from_slice(&ev);
         }
-        (holed, water, ball)
+        all
     }
 
     /// Simulates one shot from `start` at time `t0`; returns (holed, resting position or None on water).
@@ -473,77 +591,82 @@ mod tests {
         (false, Some(ball.pos))
     }
 
-    /// Playability probe: greedy beam search (up to par shots) — `cargo test -- --ignored --nocapture`.
+    const PROBE_POWERS: [f32; 6] = [3.0, 5.0, 7.5, 10.0, 13.0, MAX_POWER];
+
+    /// Playability probe: beam search over 360 angles x 6 powers per stroke, ranking resting
+    /// positions by geodesic distance to the cup (portals included). For the final stroke it
+    /// reports how many whole-degree angles hole out from the best position (robustness), and
+    /// fails if a hole needs more than par + 1 strokes or relies on a single pixel-perfect line.
+    /// Run with `cargo test --release -- --ignored --nocapture playability`.
     #[test]
     #[ignore]
     fn playability_probe() {
+        let mut failures = Vec::new();
         for (i, c) in build_courses().iter().enumerate() {
+            let field = nav::distance_to_cup(c, 0.0);
             let mut frontier = vec![c.tee];
-            let mut solved = None;
-            'depth: for depth in 1..=c.par.max(3) {
+            let mut result: Option<(u32, usize, usize)> = None;
+            for depth in 1..=(c.par + 1) {
                 let mut next: Vec<Vec2> = Vec::new();
+                let mut best_angles = 0usize;
+                let mut best_shots = 0usize;
                 for &start in &frontier {
+                    let mut angles = 0usize;
+                    let mut shots = 0usize;
                     for a in 0..360 {
                         let ang = (a as f32).to_radians();
                         let dir = vec2(ang.cos(), ang.sin());
-                        for p in [4.0, 7.0, 10.0, 13.0, MAX_POWER] {
+                        let mut any = false;
+                        for p in PROBE_POWERS {
                             let (holed, rest) = shot_from(c, start, 0.0, dir, p);
                             if holed {
-                                solved = Some(depth);
-                                break 'depth;
-                            }
-                            if let Some(r) = rest {
+                                any = true;
+                                shots += 1;
+                            } else if let Some(r) = rest {
                                 next.push(r);
                             }
                         }
-                    }
-                }
-                next.sort_by(|a, b| a.distance(c.cup).total_cmp(&b.distance(c.cup)));
-                next.dedup_by(|a, b| a.distance(*b) < 8.0);
-                next.truncate(12);
-                frontier = next;
-            }
-            println!("Hole {} {:<22} par {} -> best found: {:?}", i + 1, c.name, c.par, solved);
-        }
-    }
-
-    /// Hole 2 gap probe: fine angles through the 24 px gap between (240,240) and (280,240).
-    #[test]
-    #[ignore]
-    fn hole2_gap_probe() {
-        let c = &build_courses()[1];
-        let base = (vec2(260.0, 240.0) - c.tee).normalize();
-        let base_ang = base.y.atan2(base.x);
-        let mut through = 0;
-        let mut tried = 0;
-        let mut two_shot = None;
-        for k in -200..=200 {
-            let ang = base_ang + (k as f32 * 0.01).to_radians();
-            for p in [9.0, 11.0, 13.0, 15.0, MAX_POWER] {
-                tried += 1;
-                let (holed, rest) = shot_from(c, c.tee, 0.0, vec2(ang.cos(), ang.sin()), p);
-                if holed {
-                    two_shot = Some(1);
-                }
-                if let Some(r) = rest {
-                    if r.y < 240.0 && r.x > 250.0 {
-                        through += 1;
-                        if two_shot.is_none() {
-                            'a: for a in 0..720 {
-                                let an = (a as f32 * 0.5).to_radians();
-                                for p2 in [3.0, 5.0, 7.0, 9.0, 11.0, 13.0, MAX_POWER] {
-                                    if shot_from(c, r, 0.0, vec2(an.cos(), an.sin()), p2).0 {
-                                        two_shot = Some(2);
-                                        break 'a;
-                                    }
-                                }
-                            }
+                        if any {
+                            angles += 1;
                         }
                     }
+                    if angles > best_angles {
+                        best_angles = angles;
+                        best_shots = shots;
+                    }
+                }
+                if best_angles > 0 {
+                    result = Some((depth, best_angles, best_shots));
+                    break;
+                }
+                next.sort_by(|a, b| nav::lookup(&field, *a).total_cmp(&nav::lookup(&field, *b)));
+                next.dedup_by(|a, b| a.distance(*b) < 10.0);
+                next.truncate(10);
+                frontier = next;
+            }
+            match result {
+                Some((strokes, angles, shots)) => {
+                    println!(
+                        "Hole {} {:<22} par {} -> holed in {} stroke(s); final stroke: {} winning angles (1 deg steps), {} winning (angle, power) shots of {}",
+                        i + 1,
+                        c.name,
+                        c.par,
+                        strokes,
+                        angles,
+                        shots,
+                        360 * PROBE_POWERS.len()
+                    );
+                    if strokes > c.par + 1 || angles < 3 {
+                        failures.push(i + 1);
+                    }
+                }
+                None => {
+                    println!("Hole {} {:<22} par {} -> NOT solved within par + 1", i + 1, c.name, c.par);
+                    failures.push(i + 1);
                 }
             }
         }
-        println!("Hole 2: {through}/{tried} fine-angle tee shots pass the gap; best found: {two_shot:?}");
+        assert!(failures.is_empty(), "holes failing playability: {failures:?}");
     }
 
     #[test]
@@ -585,53 +708,51 @@ mod tests {
 
     #[test]
     fn circle_cast_hits_expanded_wall() {
-        let mut c = build_courses()[0].clone();
-        c.walls.retain(|w| w.a.x == 40.0 || w.a.y == 40.0 || w.a.x == 920.0 || w.a.y == 560.0);
-        c.walls.push(crate::course::Wall { a: vec2(300.0, 100.0), b: vec2(300.0, 500.0) });
-        let hit = circle_cast(&c, 0.0, vec2(100.0, 300.0), vec2(1.0, 0.0), 1000.0).expect("hit");
-        assert!((hit.dist - (300.0 - 100.0 - WALL_HALF_THICK - BALL_RADIUS)).abs() < 1e-3);
+        let c = test_box().wall(300.0, 100.0, 300.0, 500.0);
+        let hit = circle_cast(&c, 0.0, vec2(200.0, 300.0), vec2(1.0, 0.0), 1000.0).expect("hit");
+        assert!((hit.dist - (300.0 - 200.0 - WALL_HALF_THICK - BALL_RADIUS)).abs() < 1e-3);
         assert!((hit.normal - vec2(-1.0, 0.0)).length() < 1e-4);
-        let path = preview_path(&c, 0.0, vec2(100.0, 300.0), vec2(1.0, 0.0), 300.0);
+        let path = preview_path(&c, 0.0, vec2(200.0, 300.0), vec2(1.0, 0.0), 200.0);
         assert_eq!(path.len(), 3);
-        // Bounce goes straight back with remaining * restitution.
-        let expected_back = (300.0 - hit.dist) * WALL_RESTITUTION;
+        let expected_back = (200.0 - hit.dist) * WALL_RESTITUTION;
         assert!((path[2].x - (hit.point.x - expected_back)).abs() < 0.1);
-        // Nothing in range: two-point path.
-        let short = preview_path(&c, 0.0, vec2(100.0, 300.0), vec2(1.0, 0.0), 50.0);
-        assert_eq!(short, vec![vec2(100.0, 300.0), vec2(150.0, 300.0)]);
+        let short = preview_path(&c, 0.0, vec2(200.0, 300.0), vec2(1.0, 0.0), 50.0);
+        assert_eq!(short, vec![vec2(200.0, 300.0), vec2(250.0, 300.0)]);
     }
 
     #[test]
     fn circle_cast_ignores_wall_when_moving_away() {
-        let c = build_courses()[0].clone();
-        // Ball resting against the left outer wall, aiming right.
-        let origin = vec2(40.0 + WALL_HALF_THICK + BALL_RADIUS - 0.01, 300.0);
+        let c = test_box();
+        let origin = vec2(100.0 + WALL_HALF_THICK + BALL_RADIUS - 0.01, 300.0);
         let hit = circle_cast(&c, 0.0, origin, vec2(1.0, 0.0), 2000.0).expect("far wall");
         assert!(hit.dist > 300.0, "must not report the wall it is leaving: {hit:?}");
     }
 
     #[test]
-    fn hole1_full_power_straight_putt_drops() {
-        let c = &build_courses()[0];
-        let (holed, water, _) = simulate_shot(c, c.cup - c.tee, MAX_POWER);
-        assert!(holed && !water);
+    fn straight_putt_drops_in_open_box() {
+        let c = test_box();
+        let (holed, rest) = shot_from(&c, c.tee, 0.0, vec2(1.0, 0.0), 10.0);
+        assert!(holed, "rest {rest:?}");
     }
 
     #[test]
     fn hole4_bridge_carries_ball_over_water() {
         let c = &build_courses()[3];
-        let (holed, water, _) = simulate_shot(c, c.cup - c.tee, MAX_POWER);
-        assert!(!water, "ball on the bridge must not splash");
-        assert!(holed);
-        // Aiming off the bridge splashes.
-        let (_, water2, _) = simulate_shot(c, vec2(1.0, 0.35), MAX_POWER);
-        assert!(water2);
+        let mut ball = Ball::new(vec2(300.0, 270.0));
+        ball.vel = vec2(9.0, 0.0);
+        let ev = step_n(&mut ball, c, 100);
+        assert!(!ev.iter().any(|e| matches!(e, PhysEvent::Water { .. })), "ball on the bridge must not splash");
+        assert!(ball.pos.x > 610.0);
+        // Off the bridge it splashes.
+        let (_, rest) = shot_from(c, c.tee, 0.0, vec2(1.0, 0.0), 9.0);
+        assert!(rest.is_none());
     }
 
     #[test]
     fn sand_slows_more_than_turf() {
         let c = &build_courses()[2];
-        let mut a = Ball::new(vec2(380.0, 180.0));
+        let sand = c.sands[0].pos;
+        let mut a = Ball::new(sand);
         a.vel = vec2(5.0, 0.0);
         let mut b = Ball::new(vec2(200.0, 300.0));
         b.vel = vec2(5.0, 0.0);
@@ -645,45 +766,152 @@ mod tests {
 
     #[test]
     fn boost_accelerates_along_dir() {
-        let c = &build_courses()[5];
-        let mut ball = Ball::new(vec2(155.0, 330.0));
+        let c = &build_courses()[8];
+        let mut ball = Ball::new(c.boosts[0].rect.center());
         let mut ev = Vec::new();
         step_ball(&mut ball, c, 0.0, FIXED_DT, &mut ev);
-        assert!(ball.vel.y < 0.0);
+        assert!(ball.vel.x > 0.0);
         assert!(ev.iter().any(|e| matches!(e, PhysEvent::BoostEnter { .. })));
     }
 
     #[test]
     fn fast_ball_lips_out() {
-        let c = &build_courses()[0];
+        let c = test_box();
         let mut ball = Ball::new(c.cup - vec2(20.0, 0.0));
         ball.vel = vec2(12.0, 0.0);
         let mut ev = Vec::new();
         for _ in 0..8 {
-            step_ball(&mut ball, c, 0.0, FIXED_DT / 4.0, &mut ev);
+            step_ball(&mut ball, &c, 0.0, FIXED_DT / 4.0, &mut ev);
         }
         assert!(!ev.contains(&PhysEvent::Holed));
         assert!(ev.iter().any(|e| matches!(e, PhysEvent::CupLip { .. })));
     }
 
+    // ---- New obstacle types -------------------------------------------------
+
     #[test]
-    fn windmill_and_gate_never_push_ball_outside_course() {
-        for idx in [4usize, 8] {
-            let c = &build_courses()[idx];
-            for k in 0..400 {
-                let mut ball = Ball::new(vec2(150.0 + (k % 20) as f32 * 38.0, 60.0 + (k / 20) as f32 * 24.0));
+    fn marble_block_deflects_at_its_angle() {
+        // 45-degree deflector: a ball rolling right is turned upward.
+        let c = test_box().block(400.0, 400.0, 500.0, 200.0, 10.0);
+        let mut ball = Ball::new(vec2(300.0, 300.0));
+        ball.vel = vec2(6.0, 0.0);
+        let ev = step_n(&mut ball, &c, 120);
+        assert!(ev.iter().any(|e| matches!(e, PhysEvent::WallHit { .. })));
+        assert!(ball.vel.x < 0.0, "bounced back off the face: {}", ball.vel);
+        assert!(ball.vel.y.abs() > 1.0, "angled face adds a vertical component: {}", ball.vel);
+        // Never inside the block.
+        assert!(c.blocks[0].closest(ball.pos).2 >= BALL_RADIUS - 1e-3);
+        // Corner hit from a sharp angle still pushes out.
+        let mut b2 = Ball::new(c.blocks[0].corners()[0] + vec2(-5.0, 0.0));
+        let mut ev = Vec::new();
+        step_ball(&mut b2, &c, 0.0, FIXED_DT, &mut ev);
+        assert!(c.blocks[0].closest(b2.pos).2 >= BALL_RADIUS - 1e-3);
+    }
+
+    #[test]
+    fn moving_bumper_transfers_its_velocity() {
+        let c = test_box().mover(400.0, 200.0, 400.0, 400.0, 20.0, 2.0, 0.0);
+        let m = c.movers[0];
+        let t = std::f32::consts::FRAC_PI_4; // moving down at speed
+        assert!(m.velocity(t).y > 0.0);
+        let mut ball = Ball::new(m.pos(t) + vec2(0.0, 20.0 + BALL_RADIUS - 1.0));
+        let mut ev = Vec::new();
+        step_ball(&mut ball, &c, t, FIXED_DT, &mut ev);
+        assert!(ball.vel.y > m.velocity(t).y, "ball knocked downward faster than the bumper: {}", ball.vel);
+        assert!(ev.iter().any(|e| matches!(e, PhysEvent::MoverHit { index: 0, .. })));
+        // A resting ball overlapped by the bumper is shoved out.
+        let mut rest = Ball::new(m.pos(t) + vec2(5.0, 0.0));
+        assert!(resolve_resting_contacts(&mut rest, &c, t));
+        assert!(rest.pos.distance(m.pos(t)) >= 20.0 + BALL_RADIUS - 1e-3);
+    }
+
+    #[test]
+    fn slope_drifts_ball_downhill_and_ice_glides() {
+        let c = test_box().slope(300.0, 150.0, 200.0, 300.0, 0.0, 1.0).ice(600.0, 150.0, 200.0, 300.0);
+        let mut s = Ball::new(vec2(400.0, 200.0));
+        step_n(&mut s, &c, 120);
+        assert!(s.vel.y > 0.5 && s.pos.y > 200.0, "slope pushes down: {} {}", s.pos, s.vel);
+        let mut on_ice = Ball::new(vec2(620.0, 300.0));
+        on_ice.vel = vec2(3.0, 0.0);
+        let mut turf = Ball::new(vec2(150.0, 300.0));
+        turf.vel = vec2(3.0, 0.0);
+        step_n(&mut on_ice, &c, 120);
+        step_n(&mut turf, &c, 120);
+        assert!(on_ice.speed() > turf.speed() * 1.2, "ice keeps speed: {} vs {}", on_ice.speed(), turf.speed());
+        // A ball resting on a slope starts rolling, but not when pinned against a wall.
+        let mut r = Ball::new(vec2(400.0, 300.0));
+        assert!(resolve_resting_contacts(&mut r, &c, 0.0));
+        let walled = test_box().slope(300.0, 400.0, 200.0, 100.0, 0.0, 1.0);
+        let mut pinned = Ball::new(vec2(400.0, 500.0 - WALL_HALF_THICK - BALL_RADIUS));
+        assert!(!resolve_resting_contacts(&mut pinned, &walled, 0.0));
+    }
+
+    #[test]
+    fn portal_teleports_one_way_and_keeps_speed() {
+        let c = test_box().portal(300.0, 300.0, 700.0, 200.0, 0.0, 1.0, 0x3FBF7F);
+        let mut ball = Ball::new(vec2(280.0, 300.0));
+        ball.vel = vec2(6.0, 0.0);
+        let ev = step_n(&mut ball, &c, 10);
+        assert!(ev.iter().any(|e| matches!(e, PhysEvent::Teleport { .. })));
+        assert!(ball.vel.y > 5.0 && ball.vel.x.abs() < 1e-3, "exits along exit_dir: {}", ball.vel);
+        assert!(ball.pos.distance(vec2(700.0, 200.0)) < 70.0);
+        // The exit is not an entry: rolling over it does nothing.
+        let mut back = Ball::new(vec2(680.0, 200.0));
+        back.vel = vec2(5.0, 0.0);
+        let ev = step_n(&mut back, &c, 10);
+        assert!(!ev.iter().any(|e| matches!(e, PhysEvent::Teleport { .. })));
+    }
+
+    #[test]
+    fn gate_lets_ball_through_one_way_only() {
+        let c = test_box().gate(500.0, 100.0, 500.0, 500.0, 1.0, 0.0);
+        let mut fwd = Ball::new(vec2(450.0, 300.0));
+        fwd.vel = vec2(5.0, 0.0);
+        let ev = step_n(&mut fwd, &c, 40);
+        assert!(fwd.pos.x > 520.0, "passes along allow: {}", fwd.pos);
+        assert!(ev.iter().any(|e| matches!(e, PhysEvent::GateSwing { index: 0 })));
+        let mut back = Ball::new(vec2(550.0, 300.0));
+        back.vel = vec2(-5.0, 0.0);
+        step_n(&mut back, &c, 40);
+        assert!(back.pos.x > 500.0 && back.vel.x > 0.0, "blocked and bounced: {} {}", back.pos, back.vel);
+        // Preview: the closed side is solid, the open side is not.
+        assert!(circle_cast(&c, 0.0, vec2(700.0, 300.0), vec2(-1.0, 0.0), 300.0).is_some());
+        let open = circle_cast(&c, 0.0, vec2(300.0, 300.0), vec2(1.0, 0.0), 1000.0).unwrap();
+        assert!(open.point.x > 800.0);
+    }
+
+    #[test]
+    fn circle_cast_sees_blocks_and_movers() {
+        let c = test_box().block(400.0, 200.0, 400.0, 400.0, 10.0).mover(700.0, 300.0, 700.0, 300.0, 20.0, 1.0, 0.0);
+        let hit = circle_cast(&c, 0.0, vec2(200.0, 300.0), vec2(1.0, 0.0), 1000.0).unwrap();
+        assert!((hit.point.x - (400.0 - 10.0 - BALL_RADIUS)).abs() < 1e-2);
+        assert!((hit.normal - vec2(-1.0, 0.0)).length() < 1e-3);
+        let hit2 = circle_cast(&c, 0.0, vec2(500.0, 300.0), vec2(1.0, 0.0), 1000.0).unwrap();
+        assert!((hit2.point.x - (700.0 - 20.0 - BALL_RADIUS)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn obstacles_never_push_ball_off_the_turf() {
+        for c in build_courses() {
+            for k in 0..240 {
+                let start = vec2(100.0 + (k % 20) as f32 * 40.0, 110.0 + (k / 20) as f32 * 36.0);
+                if !c.on_turf(start) || nav::solid_distance(&c, start) < BALL_RADIUS + 1.0 {
+                    continue;
+                }
+                let mut ball = Ball::new(start);
                 ball.vel = vec2((k as f32).sin() * 16.0, (k as f32).cos() * 16.0);
                 let mut ev = Vec::new();
                 let mut t = k as f32 * 0.37;
                 for _ in 0..600 {
-                    step_ball(&mut ball, c, t, FIXED_DT / 4.0, &mut ev);
                     ev.clear();
+                    step_ball(&mut ball, &c, t, FIXED_DT / 4.0, &mut ev);
                     t += FIXED_DT / 4.0;
                     assert!(ball.speed() <= MAX_POWER + 1e-3);
+                    if ev.iter().any(|e| matches!(e, PhysEvent::Water { .. } | PhysEvent::Holed)) {
+                        break;
+                    }
                 }
-                let inner = 40.0 + WALL_HALF_THICK + BALL_RADIUS - 0.5;
-                assert!(ball.pos.x >= inner && ball.pos.x <= 960.0 - inner, "escaped x: {}", ball.pos);
-                assert!(ball.pos.y >= inner && ball.pos.y <= 600.0 - inner, "escaped y: {}", ball.pos);
+                assert!(c.on_turf(ball.pos), "{}: escaped to {} from {}", c.name, ball.pos, start);
             }
         }
     }

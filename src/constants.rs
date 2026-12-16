@@ -29,6 +29,13 @@ pub const CAPTURE_PULL: f32 = 0.28;
 pub const BOOST_ACCEL: f32 = 0.85;
 pub const MAX_SHOT_TIME: f32 = 10.0;
 
+// New obstacle types (v5 course redesign).
+pub const FRICTION_ICE: f32 = 0.996;
+pub const SLOPE_ACCEL: f32 = 0.035;
+pub const PORTAL_RADIUS: f32 = 22.0;
+pub const GATE_HALF_THICK: f32 = 5.0;
+pub const MIN_ROUTE_CLEARANCE: f32 = 25.0;
+
 pub const CANCEL_DEADZONE: f32 = 12.0;
 pub const CUP_DEFLECT_DEG: f32 = 8.0;
 pub const BUMPER_SPRING_SCALE: f32 = 1.18;
@@ -85,6 +92,33 @@ pub const UI_DARK: u32 = 0x1E2B26;
 pub const UI_PANEL: u32 = 0xF4EFE6;
 pub const UI_ACCENT: u32 = 0xE04F3E;
 pub const UI_TEXT_DARK: u32 = 0x2C3539;
+
+// New obstacle / dressing palette.
+pub const MARBLE: u32 = 0xEDE6DA;
+pub const MARBLE_VEIN: u32 = 0xB9B0A0;
+pub const MARBLE_FRONT: u32 = 0xBFB5A0;
+pub const ICE_TILE: u32 = 0xD9F1F5;
+pub const ICE_GLINT: u32 = 0xFFFFFF;
+pub const SLOPE_TILE: u32 = 0x3D7FA8;
+pub const SLOPE_ARROW: u32 = 0xE9F4FA;
+pub const GATE_WOOD: u32 = 0x8A5A3B;
+pub const GATE_WOOD_LIGHT: u32 = 0xB07A52;
+pub const PORTAL_STONE: u32 = 0xE8DCC6;
+pub const MOSAIC_BLUE: u32 = 0x1F5FA8;
+pub const MOSAIC_WHITE: u32 = 0xF2EEE4;
+pub const MOSAIC_YELLOW: u32 = 0xE9B949;
+pub const RAILING: u32 = 0x2A2F33;
+pub const LEAF_DARK: u32 = 0x3F6B35;
+pub const LEAF_MID: u32 = 0x5E8C3E;
+pub const LEAF_LIGHT: u32 = 0x8DB357;
+pub const OLIVE_LEAF: u32 = 0x8A9A6B;
+pub const CYPRESS: u32 = 0x24452E;
+pub const LEMON: u32 = 0xF4D23C;
+pub const BOUGAINVILLEA: u32 = 0xD63D8F;
+pub const TERRACOTTA_POT: u32 = 0xB5573A;
+pub const TERRACOTTA_RIM: u32 = 0xD47552;
+pub const STONE: u32 = 0xD8CCB4;
+pub const STONE_DARK: u32 = 0xA89A80;
 
 pub fn drop_shadow() -> Color {
     Color::new(0.07, 0.15, 0.11, 0.28)
