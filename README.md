@@ -3,6 +3,15 @@
 Top-down mini golf on a Mediterranean rooftop. 9 holes, par 29. Written in Rust with
 macroquad 0.4 (graphics/input), rodio 0.23 (procedurally synthesised audio), serde/serde_json (save file).
 
+**Download:** a prebuilt Windows `sunken_putt.exe` is attached to the [latest release](../../releases/latest).
+
+| | | |
+|---|---|---|
+| ![Title](screenshots/title.png) | ![Hole 1](screenshots/hole_1.png) | ![Hole 2](screenshots/hole_2.png) |
+| ![Hole 3](screenshots/hole_3.png) | ![Hole 4](screenshots/hole_4.png) | ![Hole 5](screenshots/hole_5.png) |
+| ![Hole 6](screenshots/hole_6.png) | ![Hole 7](screenshots/hole_7.png) | ![Hole 8](screenshots/hole_8.png) |
+| ![Hole 9](screenshots/hole_9.png) | ![Course select](screenshots/course_select.png) | |
+
 ## Build & run
 
 ```bash
