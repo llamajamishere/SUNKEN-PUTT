@@ -147,13 +147,13 @@ impl Block {
         (vec2(c, s), vec2(-s, c))
     }
 
-    pub fn to_local(&self, p: Vec2) -> Vec2 {
+    pub fn to_local(self, p: Vec2) -> Vec2 {
         let (ax, ay) = self.axes();
         let d = p - self.c;
         vec2(d.dot(ax), d.dot(ay))
     }
 
-    pub fn to_world(&self, l: Vec2) -> Vec2 {
+    pub fn to_world(self, l: Vec2) -> Vec2 {
         let (ax, ay) = self.axes();
         self.c + ax * l.x + ay * l.y
     }
@@ -470,6 +470,12 @@ impl Course {
     }
 }
 
+/// Save-file signature of a course list: bests are only comparable on an identical layout.
+pub fn layout_signature(courses: &[Course]) -> String {
+    let body: Vec<String> = courses.iter().map(|c| format!("{}:{}", c.name, c.par)).collect();
+    format!("v2|{}", body.join("|"))
+}
+
 /// All 9 holes. Difficulty ramps from 1 to 9; total par 29.
 pub fn build_courses() -> Vec<Course> {
     use DecorKind::*;
@@ -550,7 +556,7 @@ pub fn build_courses() -> Vec<Course> {
             .route(&[(480.0, 210.0), (700.0, 260.0), (800.0, 310.0)])
             .finish(83),
         // H9 — finale: windmill throat, boost strip between pools, one-way flap, uphill glaze to the cup.
-        Course::new("Grand Rooftop Finale", 5, (160.0, 310.0), (790.0, 160.0), &[(80.0, 100.0, 800.0, 420.0)])
+        Course::new("Grand Rooftop Finale", 5, (160.0, 310.0), (790.0, 182.0), &[(80.0, 100.0, 800.0, 420.0)])
             .wall(300.0, 100.0, 300.0, 220.0)
             .wall(300.0, 400.0, 300.0, 520.0)
             .windmill(300.0, 310.0, 50.0, 1.4, 14.0)
@@ -563,7 +569,7 @@ pub fn build_courses() -> Vec<Course> {
             .slope(660.0, 240.0, 220.0, 110.0, 0.0, 1.0)
             .mover(700.0, 455.0, 840.0, 455.0, 18.0, 1.0, 0.0)
             .sand(200.0, 450.0, 40.0)
-            .route(&[(340.0, 310.0), (600.0, 315.0), (760.0, 380.0), (790.0, 160.0)])
+            .route(&[(340.0, 310.0), (600.0, 315.0), (760.0, 380.0), (790.0, 182.0)])
             .finish(97),
     ]
 }
@@ -653,12 +659,17 @@ pub mod nav {
         free
     }
 
-    #[derive(PartialEq, PartialOrd)]
+    #[derive(PartialEq)]
     struct Node(f32, usize);
     impl Eq for Node {}
     impl Ord for Node {
         fn cmp(&self, o: &Self) -> std::cmp::Ordering {
             o.0.total_cmp(&self.0)
+        }
+    }
+    impl PartialOrd for Node {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
         }
     }
 

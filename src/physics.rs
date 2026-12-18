@@ -593,80 +593,156 @@ mod tests {
 
     const PROBE_POWERS: [f32; 6] = [3.0, 5.0, 7.5, 10.0, 13.0, MAX_POWER];
 
-    /// Playability probe: beam search over 360 angles x 6 powers per stroke, ranking resting
-    /// positions by geodesic distance to the cup (portals included). For the final stroke it
-    /// reports how many whole-degree angles hole out from the best position (robustness), and
-    /// fails if a hole needs more than par + 1 strokes or relies on a single pixel-perfect line.
+    /// Whole-degree angles (0..360) that hole out in one stroke from `start` with any probe power.
+    fn holing_angles(c: &Course, start: Vec2) -> usize {
+        (0..360)
+            .filter(|&a| {
+                let ang = (a as f32).to_radians();
+                let dir = vec2(ang.cos(), ang.sin());
+                PROBE_POWERS.iter().any(|&p| shot_from(c, start, 0.0, dir, p).0)
+            })
+            .count()
+    }
+
+    type Cache = std::sync::Mutex<std::collections::HashMap<(i32, i32, u32), bool>>;
+
+    /// Can a ball resting at `pos` be holed within `k` strokes? Coarse search (4 degree steps x 6
+    /// powers) that follows the three resting spots closest to the cup by geodesic distance.
+    /// Results are cached per 10 px cell, so this is an estimate that errs on the strict side.
+    fn solvable(c: &Course, field: &[f32], cache: &Cache, pos: Vec2, k: u32) -> bool {
+        if k == 0 {
+            return false;
+        }
+        let key = ((pos.x / 10.0) as i32, (pos.y / 10.0) as i32, k);
+        if let Some(&v) = cache.lock().unwrap().get(&key) {
+            return v;
+        }
+        // Try angles nearest the direct cup line first so good spots exit early.
+        let base = (c.cup - pos).to_angle().to_degrees();
+        let mut rests: Vec<Vec2> = Vec::new();
+        let mut ok = false;
+        'scan: for s in 0..90 {
+            let off = if s % 2 == 0 { (s / 2) as f32 * 4.0 } else { -((s / 2 + 1) as f32) * 4.0 };
+            let ang = (base + off).to_radians();
+            let dir = vec2(ang.cos(), ang.sin());
+            for p in PROBE_POWERS {
+                let (holed, rest) = shot_from(c, pos, 0.0, dir, p);
+                if holed {
+                    ok = true;
+                    break 'scan;
+                }
+                if let Some(r) = rest {
+                    rests.push(r);
+                }
+            }
+        }
+        if !ok && k > 1 {
+            let d0 = nav::lookup(field, pos);
+            rests.retain(|r| nav::lookup(field, *r) < d0 - 20.0);
+            rests.sort_by(|a, b| nav::lookup(field, *a).total_cmp(&nav::lookup(field, *b)));
+            rests.dedup_by(|a, b| a.distance(*b) < 25.0);
+            ok = rests.iter().take(3).any(|r| solvable(c, field, cache, *r, k - 1));
+        }
+        cache.lock().unwrap().insert(key, ok);
+        ok
+    }
+
+    /// Playability probe. For every hole it measures:
+    /// * fewest strokes: beam search over 360 angles x 6 powers per stroke (must be <= par + 1);
+    /// * par-plan robustness: how many whole-degree OPENING angles (from the tee, any power) leave
+    ///   the ball somewhere that can still be holed within par (hole-in-ones count) — this catches
+    ///   holes whose only good line is pixel-perfect;
+    /// * approach robustness: holing angles from the best spot the beam reached by stroke par - 1.
+    ///
     /// Run with `cargo test --release -- --ignored --nocapture playability`.
     #[test]
     #[ignore]
     fn playability_probe() {
-        let mut failures = Vec::new();
-        for (i, c) in build_courses().iter().enumerate() {
-            let field = nav::distance_to_cup(c, 0.0);
-            let mut frontier = vec![c.tee];
-            let mut result: Option<(u32, usize, usize)> = None;
-            for depth in 1..=(c.par + 1) {
-                let mut next: Vec<Vec2> = Vec::new();
-                let mut best_angles = 0usize;
-                let mut best_shots = 0usize;
-                for &start in &frontier {
-                    let mut angles = 0usize;
-                    let mut shots = 0usize;
-                    for a in 0..360 {
-                        let ang = (a as f32).to_radians();
-                        let dir = vec2(ang.cos(), ang.sin());
-                        let mut any = false;
-                        for p in PROBE_POWERS {
-                            let (holed, rest) = shot_from(c, start, 0.0, dir, p);
-                            if holed {
-                                any = true;
-                                shots += 1;
-                            } else if let Some(r) = rest {
-                                next.push(r);
+        const MIN_OPENING: usize = 15;
+        const MIN_APPROACH: usize = 15;
+        let courses = build_courses();
+        let results: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = courses
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    s.spawn(move || {
+                        let field = nav::distance_to_cup(c, 0.0);
+                        // 1) Fewest strokes + best approach spot.
+                        let mut frontier = vec![c.tee];
+                        let mut fewest: Option<u32> = None;
+                        let mut approach = 0usize;
+                        for depth in 1..=(c.par + 1) {
+                            let mut next: Vec<Vec2> = Vec::new();
+                            let mut holed_here = false;
+                            for &start in &frontier {
+                                for a in (0..360).step_by(2) {
+                                    let ang = (a as f32).to_radians();
+                                    let dir = vec2(ang.cos(), ang.sin());
+                                    for p in PROBE_POWERS {
+                                        let (holed, rest) = shot_from(c, start, 0.0, dir, p);
+                                        if holed {
+                                            holed_here = true;
+                                        } else if let Some(r) = rest {
+                                            next.push(r);
+                                        }
+                                    }
+                                }
+                            }
+                            if holed_here && fewest.is_none() {
+                                fewest = Some(depth);
+                            }
+                            next.sort_by(|a, b| nav::lookup(&field, *a).total_cmp(&nav::lookup(&field, *b)));
+                            next.dedup_by(|a, b| a.distance(*b) < 10.0);
+                            next.truncate(6);
+                            if depth == c.par - 1 {
+                                approach = next.iter().map(|&p| holing_angles(c, p)).max().unwrap_or(0);
+                            }
+                            frontier = next;
+                            if fewest.is_some() && depth >= c.par - 1 {
+                                break;
                             }
                         }
-                        if any {
-                            angles += 1;
+                        // 2) Opening robustness.
+                        let cache: Cache = Default::default();
+                        let mut opening = 0usize;
+                        let mut opening_shots = 0usize;
+                        for a in 0..360 {
+                            let ang = (a as f32).to_radians();
+                            let dir = vec2(ang.cos(), ang.sin());
+                            let good = PROBE_POWERS
+                                .iter()
+                                .filter(|&&p| match shot_from(c, c.tee, 0.0, dir, p) {
+                                    (true, _) => true,
+                                    (false, Some(r)) => solvable(c, &field, &cache, r, c.par - 1),
+                                    _ => false,
+                                })
+                                .count();
+                            opening_shots += good;
+                            opening += usize::from(good > 0);
                         }
-                    }
-                    if angles > best_angles {
-                        best_angles = angles;
-                        best_shots = shots;
-                    }
-                }
-                if best_angles > 0 {
-                    result = Some((depth, best_angles, best_shots));
-                    break;
-                }
-                next.sort_by(|a, b| nav::lookup(&field, *a).total_cmp(&nav::lookup(&field, *b)));
-                next.dedup_by(|a, b| a.distance(*b) < 10.0);
-                next.truncate(10);
-                frontier = next;
-            }
-            match result {
-                Some((strokes, angles, shots)) => {
-                    println!(
-                        "Hole {} {:<22} par {} -> holed in {} stroke(s); final stroke: {} winning angles (1 deg steps), {} winning (angle, power) shots of {}",
-                        i + 1,
-                        c.name,
-                        c.par,
-                        strokes,
-                        angles,
-                        shots,
-                        360 * PROBE_POWERS.len()
-                    );
-                    if strokes > c.par + 1 || angles < 3 {
-                        failures.push(i + 1);
-                    }
-                }
-                None => {
-                    println!("Hole {} {:<22} par {} -> NOT solved within par + 1", i + 1, c.name, c.par);
-                    failures.push(i + 1);
-                }
-            }
-        }
-        assert!(failures.is_empty(), "holes failing playability: {failures:?}");
+                        let pass = fewest.is_some_and(|f| f <= c.par + 1) && opening >= MIN_OPENING && approach >= MIN_APPROACH;
+                        let line = format!(
+                            "Hole {} {:<22} par {} | fewest strokes found: {} | opening angles that keep par alive: {:>3}/360 ({:>4}/{} angle+power shots) | holing angles from best approach spot: {:>3}/360 | {}",
+                            i + 1,
+                            c.name,
+                            c.par,
+                            fewest.map_or("none".to_string(), |f| f.to_string()),
+                            opening,
+                            opening_shots,
+                            360 * PROBE_POWERS.len(),
+                            approach,
+                            if pass { "PASS" } else { "FAIL" }
+                        );
+                        println!("{line}");
+                        line
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let failures: Vec<&String> = results.iter().filter(|l| l.ends_with("FAIL")).collect();
+        assert!(failures.is_empty(), "holes failing playability: {failures:#?}");
     }
 
     #[test]

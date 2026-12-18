@@ -9,7 +9,7 @@
 use macroquad::prelude::*;
 
 use crate::constants::*;
-use crate::course::{Block, Course, Gate, Portal, Slope};
+use crate::course::{AreaRect, Block, Course, Gate, Portal, Slope};
 use crate::decor;
 use crate::physics;
 use crate::textures::draw_tiled;
@@ -213,6 +213,216 @@ fn panel(r: Rect) {
 }
 
 // ---------------------------------------------------------------------------
+// New obstacle drawing helpers
+// ---------------------------------------------------------------------------
+
+fn quad(c: [Vec2; 4], col: Color) {
+    draw_triangle(c[0], c[1], c[2], col);
+    draw_triangle(c[0], c[2], c[3], col);
+}
+
+fn chevron(p: Vec2, d: Vec2, size: f32, thick: f32, col: Color) {
+    let perp = vec2(-d.y, d.x);
+    let tip = p + d * size * 0.6;
+    let back = p - d * size * 0.4;
+    let l = back + perp * size * 0.7;
+    let r = back - perp * size * 0.7;
+    draw_line(l.x, l.y, tip.x, tip.y, thick, col);
+    draw_line(r.x, r.y, tip.x, tip.y, thick, col);
+}
+
+/// Glazed blue tiles with drift chevrons that crawl along the slope direction.
+fn draw_slope(s: &Slope, t: f32) {
+    let r = s.rect;
+    draw_rectangle(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, hex(STONE_DARK));
+    draw_rectangle(r.x, r.y, r.w, r.h, hex(SLOPE_TILE));
+    let tile = 20.0;
+    let grout = Color::new(1.0, 1.0, 1.0, 0.16);
+    let mut x = r.x + tile;
+    while x < r.x + r.w - 1.0 {
+        draw_line(x, r.y, x, r.y + r.h, 1.0, grout);
+        x += tile;
+    }
+    let mut y = r.y + tile;
+    while y < r.y + r.h - 1.0 {
+        draw_line(r.x, y, r.x + r.w, y, 1.0, grout);
+        y += tile;
+    }
+    // Glaze shine on the "high" side of the slope.
+    let hi = Color::new(1.0, 1.0, 1.0, 0.18);
+    let d = s.dir;
+    if d.x.abs() > d.y.abs() {
+        let sx = if d.x > 0.0 { r.x } else { r.x + r.w - 10.0 };
+        draw_rectangle(sx, r.y, 10.0, r.h, hi);
+    } else {
+        let sy = if d.y > 0.0 { r.y } else { r.y + r.h - 10.0 };
+        draw_rectangle(r.x, sy, r.w, 10.0, hi);
+    }
+    // Chevrons wrap around inside the rect and fade near the edges.
+    let spacing = 40.0;
+    let phase = (t * 26.0) % spacing;
+    let nx = (r.w / spacing).ceil() as i32;
+    let ny = (r.h / spacing).ceil() as i32;
+    for i in 0..nx {
+        for j in 0..ny {
+            let base = vec2(spacing * (i as f32 + 0.5), spacing * (j as f32 + 0.5)) + d * phase;
+            let lp = vec2(base.x.rem_euclid(nx as f32 * spacing), base.y.rem_euclid(ny as f32 * spacing));
+            if lp.x > r.w || lp.y > r.h {
+                continue;
+            }
+            let edge = lp.x.min(r.w - lp.x).min(lp.y).min(r.h - lp.y);
+            let a = (edge / 14.0).clamp(0.0, 1.0) * 0.85;
+            if a > 0.02 {
+                chevron(vec2(r.x, r.y) + lp, d, 14.0, 3.0, with_alpha(hex(SLOPE_ARROW), a));
+            }
+        }
+    }
+}
+
+/// Polished ice tiles with a sheen wave travelling diagonally across them.
+fn draw_ice(r: &AreaRect, t: f32) {
+    draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, hex(0x9CC9D6));
+    draw_rectangle(r.x, r.y, r.w, r.h, hex(ICE_TILE));
+    let tile = 30.0;
+    let nx = (r.w / tile).ceil() as i32;
+    let ny = (r.h / tile).ceil() as i32;
+    for i in 0..nx {
+        for j in 0..ny {
+            let x0 = r.x + i as f32 * tile;
+            let y0 = r.y + j as f32 * tile;
+            let w = tile.min(r.x + r.w - x0);
+            let h = tile.min(r.y + r.h - y0);
+            if (i + j) % 2 == 0 {
+                draw_rectangle(x0, y0, w, h, Color::new(0.75, 0.9, 0.95, 0.35));
+            }
+            let wave = (t * 1.6 - (i + j) as f32 * 0.55).sin().max(0.0);
+            if w > 12.0 && h > 12.0 {
+                let a = 0.15 + 0.6 * wave;
+                draw_line(x0 + 5.0, y0 + h - 7.0, x0 + w - 7.0, y0 + 5.0, 2.0, with_alpha(hex(ICE_GLINT), a));
+                draw_line(x0 + 11.0, y0 + h - 5.0, x0 + w - 5.0, y0 + 11.0, 1.0, with_alpha(hex(ICE_GLINT), a * 0.6));
+            }
+            // Occasional star glint.
+            let g = (t * 0.9 + decor::hash2(i, j, 7) * 6.0).fract();
+            if g < 0.12 && w > 16.0 && h > 16.0 {
+                let k = 1.0 - (g / 0.12 - 0.5).abs() * 2.0;
+                let c = vec2(x0 + w * 0.5, y0 + h * 0.5);
+                let s = 5.0 * k;
+                draw_line(c.x - s, c.y, c.x + s, c.y, 1.5, WHITE);
+                draw_line(c.x, c.y - s, c.x, c.y + s, 1.5, WHITE);
+            }
+        }
+    }
+    let mut x = r.x + tile;
+    while x < r.x + r.w - 1.0 {
+        draw_line(x, r.y, x, r.y + r.h, 1.0, Color::new(0.5, 0.7, 0.8, 0.45));
+        x += tile;
+    }
+    let mut y = r.y + tile;
+    while y < r.y + r.h - 1.0 {
+        draw_line(r.x, y, r.x + r.w, y, 1.0, Color::new(0.5, 0.7, 0.8, 0.45));
+        y += tile;
+    }
+}
+
+/// Stone archway ring with a rotating coloured swirl (entry) and a smaller marked exit ring.
+fn draw_portal(p: &Portal, t: f32, flash: f32) {
+    let col = hex(p.color);
+    let r = PORTAL_RADIUS;
+    // Entry.
+    let e = p.entry;
+    let glow = 0.25 + 0.25 * (t * 3.0).sin().abs() + 0.5 * flash;
+    draw_circle(e.x, e.y, r + 12.0 + 6.0 * flash, with_alpha(col, 0.18 * glow));
+    draw_circle(e.x, e.y + 3.0, r + 6.0, hex(STONE_DARK));
+    draw_circle(e.x, e.y, r + 6.0, hex(PORTAL_STONE));
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let q = e + vec2(a.cos(), a.sin()) * (r + 3.0);
+        draw_circle(q.x, q.y, 1.6, hex(STONE_DARK));
+    }
+    draw_circle(e.x, e.y, r, Color::new(col.r * 0.35, col.g * 0.35, col.b * 0.35, 1.0));
+    let light = Color::new((col.r + 0.35).min(1.0), (col.g + 0.35).min(1.0), (col.b + 0.35).min(1.0), 0.9);
+    for k in 0..3 {
+        let rot = t * 160.0 + k as f32 * 120.0;
+        draw_arc(e.x, e.y, 24, r * 0.75, rot, 3.0, 110.0, light);
+        draw_arc(e.x, e.y, 24, r * 0.4, -rot * 1.3 + 30.0, 2.5, 90.0, with_alpha(col, 0.95));
+    }
+    draw_circle(e.x, e.y, 3.0 + 1.5 * (t * 6.0).sin().abs(), WHITE);
+    // Exit.
+    let x = p.exit;
+    let rx = r * 0.75;
+    draw_circle(x.x, x.y, rx + 8.0 + 6.0 * flash, with_alpha(col, 0.15 * glow));
+    draw_circle_lines(x.x, x.y, rx + 3.0, 4.0, hex(PORTAL_STONE));
+    draw_circle_lines(x.x, x.y, rx - 1.0, 2.0, with_alpha(col, 0.9));
+    let pulse = (t * 2.0).fract();
+    draw_circle_lines(x.x, x.y, rx * (0.3 + 0.7 * pulse), 1.5, with_alpha(col, 0.8 * (1.0 - pulse)));
+    chevron(x + p.exit_dir * (rx + 14.0), p.exit_dir, 12.0, 3.0, with_alpha(col, 0.9));
+}
+
+fn gate_unit(g: &Gate) -> (Vec2, f32) {
+    let d = g.b - g.a;
+    let len = d.length();
+    (d / len.max(1e-6), len)
+}
+
+fn draw_block_extruded(b: &Block) {
+    let c = b.corners();
+    let mut k = 1.5;
+    while k <= WALL_FRONT_DEPTH {
+        quad(c.map(|p| p + vec2(0.0, k)), hex(MARBLE_FRONT));
+        k += 1.5;
+    }
+    // Front-face bottom edge.
+    let bottom = c.map(|p| p + vec2(0.0, WALL_FRONT_DEPTH));
+    for i in 0..4 {
+        let (a, e) = (bottom[i], bottom[(i + 1) % 4]);
+        draw_line(a.x, a.y, e.x, e.y, 1.5, with_alpha(hex(WALL_OUTLINE), 0.8));
+    }
+    quad(c, hex(MARBLE));
+    // Veins.
+    let h = b.half;
+    let vein = with_alpha(hex(MARBLE_VEIN), 0.9);
+    let seeds = [(-0.85, 0.3, -0.2, -0.5), (-0.1, 0.6, 0.7, -0.1), (0.35, -0.6, 0.9, 0.45)];
+    for (x0, y0, x1, y1) in seeds {
+        let p0 = b.to_world(vec2(h.x * x0, h.y * y0));
+        let p1 = b.to_world(vec2(h.x * x1, h.y * y1));
+        draw_line(p0.x, p0.y, p1.x, p1.y, 1.2, vein);
+    }
+    // Top bevel highlight + outline.
+    for i in 0..4 {
+        let (a, e) = (c[i], c[(i + 1) % 4]);
+        draw_line(a.x, a.y, e.x, e.y, 2.0, hex(WALL_OUTLINE));
+    }
+    let hl = Color::new(1.0, 1.0, 1.0, 0.55);
+    let inner = [b.to_world(vec2(-h.x + 2.5, -h.y + 2.5)), b.to_world(vec2(h.x - 2.5, -h.y + 2.5))];
+    draw_line(inner[0].x, inner[0].y, inner[1].x, inner[1].y, 1.5, hl);
+}
+
+fn draw_brass(pos: Vec2, r: f32) {
+    draw_circle(pos.x, pos.y + 3.0, r, hex(BUMPER_RIM));
+    draw_circle(pos.x, pos.y, r, hex(BUMPER_RIM));
+    draw_circle(pos.x, pos.y, r - 3.0, hex(BUMPER_BRASS));
+    draw_circle(pos.x - r * 0.18, pos.y - r * 0.2, r * 0.55, hex(BUMPER_HIGHLIGHT));
+    draw_circle(pos.x, pos.y, r * 0.38, hex(BUMPER_BRASS));
+    draw_circle(pos.x - r * 0.35, pos.y - r * 0.4, r * 0.14, WHITE);
+    draw_circle_lines(pos.x, pos.y, r - 1.5, 1.5, with_alpha(hex(BUMPER_RIM), 0.8));
+}
+
+fn mover_scale(g: &Game, i: usize) -> f32 {
+    let a = g.mover_anim.get(i).copied().unwrap_or(0.0);
+    1.0 + (BUMPER_SPRING_SCALE - 1.0) * a * (a * 9.0).cos().abs()
+}
+
+/// Saloon-style double flap hinged at both posts, swinging open toward `allow`.
+fn gate_leaves(g: &Gate, swing: f32, t: f32) -> [(Vec2, Vec2); 2] {
+    let (u, len) = gate_unit(g);
+    let theta = swing * 1.25 + (t * 2.2).sin() * 0.03;
+    let half = len * 0.5 - 2.0;
+    let d1 = u * theta.cos() + g.allow * theta.sin();
+    let d2 = -u * theta.cos() + g.allow * theta.sin();
+    [(g.a, g.a + d1 * half), (g.b, g.b + d2 * half)]
+}
+
+// ---------------------------------------------------------------------------
 // Frame
 // ---------------------------------------------------------------------------
 
@@ -374,6 +584,39 @@ fn layer3_sand_boost(g: &Game, c: &Course) {
             s += spacing;
         }
     }
+    for sl in &c.slopes {
+        draw_slope(sl, g.time);
+    }
+    for r in &c.ices {
+        draw_ice(r, g.time);
+    }
+    // Brass track grooves the oscillating bumpers ride along.
+    for m in &c.movers {
+        draw_line(m.a.x, m.a.y, m.b.x, m.b.y, 8.0, Color::new(0.1, 0.12, 0.1, 0.18));
+        let len = m.a.distance(m.b);
+        let d = (m.b - m.a) / len.max(1e-6);
+        let mut s = 0.0;
+        while s < len {
+            let p0 = m.a + d * s;
+            let p1 = m.a + d * (s + 8.0).min(len);
+            draw_line(p0.x, p0.y, p1.x, p1.y, 2.0, with_alpha(hex(BUMPER_RIM), 0.55));
+            s += 16.0;
+        }
+        for e in [m.a, m.b] {
+            draw_circle(e.x, e.y, 5.0, with_alpha(hex(BUMPER_RIM), 0.7));
+        }
+    }
+    // Painted floor arrows showing which way each one-way gate opens.
+    for gt in &c.gates {
+        let mid = (gt.a + gt.b) * 0.5;
+        for k in [-1.0f32, 1.0] {
+            let p = mid + gt.allow * (k * 26.0 - 4.0);
+            chevron(p, gt.allow, 16.0, 4.0, with_alpha(hex(GATE_WOOD), 0.8));
+        }
+    }
+    for p in &c.portals {
+        draw_portal(p, g.time, g.portal_flash);
+    }
 }
 
 // 4 ------------------------------------------------------------------------
@@ -443,6 +686,20 @@ fn layer5_shadows(g: &Game, c: &Course) {
         }
         draw_circle(m.pos.x + o.x, m.pos.y + o.y, m.thick * 0.85, sh);
     }
+    for b in &c.blocks {
+        quad(b.corners().map(|p| p + o + vec2(0.0, WALL_FRONT_DEPTH * 0.5)), sh);
+    }
+    for (i, m) in c.movers.iter().enumerate() {
+        let p = m.pos(g.time);
+        draw_circle(p.x + o.x, p.y + o.y, m.r * mover_scale(g, i), sh);
+    }
+    for (i, gt) in c.gates.iter().enumerate() {
+        let swing = g.gate_anim.get(i).copied().unwrap_or(0.0);
+        for (a, b) in gate_leaves(gt, swing, g.time) {
+            capsule(a + o * 0.6, b + o * 0.6, GATE_HALF_THICK, sh);
+        }
+    }
+    decor::draw_bird_shadows(g.time);
     if ball_visible(g) {
         let s = ball_draw_scale(g);
         if s > 0.01 {
@@ -498,6 +755,9 @@ fn layer6_walls(g: &Game, c: &Course) {
         draw_circle(b.pos.x - r * 0.35, b.pos.y - r * 0.4, r * 0.14, WHITE);
         draw_circle_lines(b.pos.x, b.pos.y, r - 1.5, 1.5, with_alpha(hex(BUMPER_RIM), 0.8));
     }
+    for b in &c.blocks {
+        draw_block_extruded(b);
+    }
 }
 
 // 7 ------------------------------------------------------------------------
@@ -541,6 +801,36 @@ fn layer7_moving(g: &Game, c: &Course) {
         draw_circle(m.pos.x, m.pos.y, hr, hex(BUMPER_BRASS));
         draw_circle(m.pos.x - 2.0, m.pos.y - 2.0, hr * 0.55, hex(BUMPER_HIGHLIGHT));
         draw_circle(m.pos.x, m.pos.y, 2.5, hex(BUMPER_RIM));
+    }
+    for (i, m) in c.movers.iter().enumerate() {
+        let p = m.pos(t);
+        let r = m.r * mover_scale(g, i);
+        draw_brass(p, r);
+        // Engraved ring marks it as a moving piece.
+        draw_circle_lines(p.x, p.y, r * 0.7, 1.2, with_alpha(hex(BUMPER_RIM), 0.7));
+    }
+    for (i, gt) in c.gates.iter().enumerate() {
+        let swing = g.gate_anim.get(i).copied().unwrap_or(0.0);
+        for (a, b) in gate_leaves(gt, swing, t) {
+            capsule(a + vec2(0.0, 3.0), b + vec2(0.0, 3.0), GATE_HALF_THICK, hex(WALL_OUTLINE));
+            capsule(a, b, GATE_HALF_THICK, hex(GATE_WOOD));
+            capsule(a, b, GATE_HALF_THICK - 2.0, hex(GATE_WOOD_LIGHT));
+            let d = (b - a).normalize_or_zero();
+            let mut s = 10.0;
+            while s < a.distance(b) - 4.0 {
+                let q = a + d * s;
+                let n = vec2(-d.y, d.x) * (GATE_HALF_THICK - 1.0);
+                draw_line(q.x - n.x, q.y - n.y, q.x + n.x, q.y + n.y, 1.0, hex(GATE_WOOD));
+                s += 10.0;
+            }
+        }
+        // Stone posts.
+        for p in [gt.a, gt.b] {
+            draw_circle(p.x, p.y + 4.0, WALL_HALF_THICK, hex(WALL_FRONT));
+            draw_circle(p.x, p.y, WALL_HALF_THICK, hex(WALL_OUTLINE));
+            draw_circle(p.x, p.y, WALL_HALF_THICK - 2.0, hex(STONE));
+            draw_circle(p.x - 2.0, p.y - 2.0, 2.0, hex(GATE_WOOD_LIGHT));
+        }
     }
 }
 
@@ -657,6 +947,11 @@ fn layer8_aim_ball(g: &Game, c: &Course) {
 
 // 9 ------------------------------------------------------------------------
 fn layer9_fx_ui(g: &Game, c: &Course, t: &Text) {
+    // Ambient air above the course: string lights, drifting petals, butterflies, birds.
+    if let Some(lights) = g.lights.get(g.hole) {
+        decor::draw_string_lights(lights, g.time);
+    }
+    decor::draw_ambient_air(&c.decor, g.time);
     for p in &g.particles {
         let k = (p.life / p.max_life).clamp(0.0, 1.0);
         match p.kind {
@@ -736,6 +1031,7 @@ fn draw_hud(g: &Game, c: &Course, t: &Text) {
     let sound = if g.audio.muted { "MUTED" } else { "SOUND" };
     t.right(&format!("TOTAL {total} ({vs_txt})   [M] {sound}"), 946.0, 21.0, 18.0, white);
     // Bottom hint strip.
+    draw_rectangle(0.0, 578.0, LOGICAL_W, 22.0, with_alpha(hex(UI_DARK), 0.7));
     t.center(
         "Drag anywhere to aim  -  R restart  -  M mute  -  P/Esc pause  -  N next hole",
         480.0,
@@ -749,7 +1045,13 @@ fn draw_title(g: &Game, t: &Text) {
     draw_rectangle(0.0, 0.0, LOGICAL_W, LOGICAL_H, Color::new(0.04, 0.12, 0.09, 0.38));
     let bob = (g.time * 1.6).sin() * 4.0;
     t.center_shadow("SUNKEN PUTT", 480.0, 210.0 + bob, 92.0, hex(UI_PANEL));
-    t.center("Mediterranean Rooftop Mini Golf  -  9 holes  -  Par 29", 480.0, 262.0, 22.0, hex(BUMPER_HIGHLIGHT));
+    t.center(
+        &format!("Mediterranean Rooftop Mini Golf  -  {} holes  -  Par {}", g.courses.len(), g.total_par()),
+        480.0,
+        262.0,
+        22.0,
+        hex(BUMPER_HIGHLIGHT),
+    );
     button(t, layout::title_play(), "PLAY", g.mouse, true);
     button(t, layout::title_courses(), "COURSE SELECT", g.mouse, false);
     let best = match g.save.data.best_total {
@@ -781,11 +1083,32 @@ fn draw_course_select(g: &Game, t: &Text) {
             draw_rectangle(r.x + 6.0, r.y + 8.0, 4.0, r.h - 16.0, hex(UI_ACCENT));
         }
         t.left(&format!("HOLE {}", i + 1), r.x + 16.0, r.y + 26.0, 20.0, hex(UI_ACCENT));
-        t.left(c.name, r.x + 16.0, r.y + 50.0, 18.0, hex(UI_TEXT_DARK));
+        draw_minimap(c, vec2(r.x + r.w - 58.0, r.y + 7.0), 0.05);
+        t.left(c.name, r.x + 16.0, r.y + 57.0, 18.0, hex(UI_TEXT_DARK));
         let best = g.save.best_for(i).map(|b| b.to_string()).unwrap_or_else(|| "-".to_string());
-        t.left(&format!("PAR {}    BEST {}", c.par, best), r.x + 16.0, r.y + 76.0, 17.0, hex(0x5B6660));
+        t.left(&format!("PAR {}    BEST {}", c.par, best), r.x + 16.0, r.y + 81.0, 17.0, hex(0x5B6660));
     }
     button(t, layout::course_back(), "BACK", g.mouse, false);
+}
+
+/// Tiny plan view of a hole for the course-select cards.
+fn draw_minimap(c: &Course, at: Vec2, k: f32) {
+    draw_rectangle(at.x - 2.0, at.y - 2.0, LOGICAL_W * k + 4.0, LOGICAL_H * k + 4.0, hex(COURTYARD));
+    for r in &c.turf {
+        draw_rectangle(at.x + r.x * k, at.y + r.y * k, r.w * k, r.h * k, hex(TURF_PRIMARY));
+    }
+    for w in &c.waters {
+        draw_rectangle(at.x + w.x * k, at.y + w.y * k, w.w * k, w.h * k, hex(WATER_SURFACE));
+    }
+    for w in &c.walls {
+        draw_line(at.x + w.a.x * k, at.y + w.a.y * k, at.x + w.b.x * k, at.y + w.b.y * k, 1.0, hex(WALL_TOP));
+    }
+    for b in &c.blocks {
+        let p = b.corners().map(|q| at + q * k);
+        quad(p, hex(MARBLE));
+    }
+    draw_circle(at.x + c.tee.x * k, at.y + c.tee.y * k, 1.8, WHITE);
+    draw_circle(at.x + c.cup.x * k, at.y + c.cup.y * k, 2.0, hex(FLAG_PENNANT));
 }
 
 fn draw_pause(g: &Game, t: &Text) {

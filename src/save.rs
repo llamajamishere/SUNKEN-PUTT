@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SaveFile {
+    /// Course layout signature the bests were set on. Saves from another layout (including
+    /// pre-redesign saves, which lack this field) are discarded on load.
+    #[serde(default)]
+    pub layout: String,
     pub best_per_hole: Vec<Option<u32>>,
     pub best_total: Option<u32>,
 }
@@ -39,16 +43,18 @@ pub fn default_save_path() -> PathBuf {
 }
 
 impl SaveData {
-    pub fn load_or_default(hole_count: usize) -> Self {
-        Self::load_from(Some(default_save_path()), hole_count)
+    pub fn load_or_default(hole_count: usize, layout: &str) -> Self {
+        Self::load_from(Some(default_save_path()), hole_count, layout)
     }
 
-    pub fn load_from(path: Option<PathBuf>, hole_count: usize) -> Self {
+    pub fn load_from(path: Option<PathBuf>, hole_count: usize, layout: &str) -> Self {
         let mut data = path
             .as_deref()
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<SaveFile>(&s).ok())
+            .filter(|d| d.layout == layout)
             .unwrap_or_default();
+        data.layout = layout.to_string();
         data.best_per_hole.resize(hole_count, None);
         SaveData { data, path, last_write_ok: true }
     }
@@ -117,14 +123,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sunken_putt_test_{}", std::process::id()));
         let path = dir.join("save.json");
         let _ = fs::remove_dir_all(&dir);
-        let mut s = SaveData::load_from(Some(path.clone()), 9);
+        let mut s = SaveData::load_from(Some(path.clone()), 9, "L1");
         assert_eq!(s.best_for(0), None);
         assert!(s.record_hole_best(0, 3));
         assert!(!s.record_hole_best(0, 4));
         assert!(s.record_hole_best(0, 2));
         assert!(s.record_total(27));
         assert!(!s.record_total(30));
-        let s2 = SaveData::load_from(Some(path), 9);
+        let s2 = SaveData::load_from(Some(path), 9, "L1");
         assert_eq!(s2.best_for(0), Some(2));
         assert_eq!(s2.data.best_total, Some(27));
         assert_eq!(s2.data.best_per_hole.len(), 9);
@@ -137,8 +143,26 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("save.json");
         fs::write(&path, "{not json").unwrap();
-        let s = SaveData::load_from(Some(path), 9);
+        let s = SaveData::load_from(Some(path), 9, "L1");
         assert_eq!(s.data.best_per_hole, vec![None; 9]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_from_another_layout_are_reset() {
+        let dir = std::env::temp_dir().join(format!("sunken_putt_layout_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save.json");
+        // Pre-redesign format: no layout field at all.
+        fs::write(&path, r#"{"best_per_hole":[2,3,1,4,2,3,2,4,5],"best_total":18}"#).unwrap();
+        let s = SaveData::load_from(Some(path.clone()), 9, "v2");
+        assert_eq!(s.data.best_per_hole, vec![None; 9]);
+        assert_eq!(s.data.best_total, None);
+        // Same layout survives a reload; a different one is reset.
+        let mut s = s;
+        assert!(s.record_total(30));
+        assert_eq!(SaveData::load_from(Some(path.clone()), 9, "v2").data.best_total, Some(30));
+        assert_eq!(SaveData::load_from(Some(path), 9, "v3").data.best_total, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

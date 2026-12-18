@@ -137,13 +137,14 @@ pub fn auto_fill_decor(turf: &[AreaRect], existing: &[Decor], seed: u32) -> Vec<
 }
 
 /// String lights between nearby lanterns whose whole span stays over the surround.
+/// Shortest spans first, each lantern carries at most two strings, at most 7 strings per hole.
 pub fn string_lights(turf: &[AreaRect], decor: &[Decor]) -> Vec<(Vec2, Vec2)> {
     let lanterns: Vec<Vec2> = decor.iter().filter(|d| d.kind == DecorKind::Lantern).map(|d| d.pos).collect();
-    let mut out = Vec::new();
+    let mut spans = Vec::new();
     for (i, a) in lanterns.iter().enumerate() {
-        for b in lanterns.iter().skip(i + 1) {
+        for (j, b) in lanterns.iter().enumerate().skip(i + 1) {
             let d = a.distance(*b);
-            if !(60.0..=230.0).contains(&d) {
+            if !(90.0..=220.0).contains(&d) {
                 continue;
             }
             let clear = (0..=16).all(|k| {
@@ -151,8 +152,21 @@ pub fn string_lights(turf: &[AreaRect], decor: &[Decor]) -> Vec<(Vec2, Vec2)> {
                 turf.iter().all(|t| t.distance(p) >= DECOR_MARGIN)
             });
             if clear {
-                out.push((*a, *b));
+                spans.push((d, i, j));
             }
+        }
+    }
+    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut degree = vec![0u8; lanterns.len()];
+    let mut out: Vec<(Vec2, Vec2)> = Vec::new();
+    for (_, i, j) in spans {
+        if out.len() >= 7 {
+            break;
+        }
+        if degree[i] < 2 && degree[j] < 2 {
+            degree[i] += 1;
+            degree[j] += 1;
+            out.push((lanterns[i], lanterns[j]));
         }
     }
     out
@@ -484,7 +498,7 @@ fn bird_pos(i: usize, t: f32) -> Option<(Vec2, f32)> {
     }
     let u = ph / dur;
     let y0 = 90.0 + 140.0 * i as f32;
-    let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+    let dir = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
     let x = if dir > 0.0 { -60.0 + u * 1080.0 } else { 1020.0 - u * 1080.0 };
     Some((vec2(x, y0 + (u * 9.0).sin() * 20.0 + u * 60.0), dir))
 }

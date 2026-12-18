@@ -19,7 +19,7 @@ use macroquad::prelude::*;
 
 use crate::audio::{Sfx, SoundEngine};
 use crate::constants::*;
-use crate::course::{build_courses, Course};
+use crate::course::{build_courses, layout_signature, Course};
 use crate::physics::{Ball, PhysEvent};
 use crate::render::{layout, Viewport};
 use crate::save::SaveData;
@@ -111,6 +111,8 @@ pub struct Game {
     /// Glow of portal archways after a teleport.
     pub portal_flash: f32,
     pub flag_alpha: f32,
+    /// Cached string-light spans per hole.
+    pub lights: Vec<Vec<(Vec2, Vec2)>>,
 
     pub new_best_hole: bool,
     pub new_best_total: bool,
@@ -133,10 +135,11 @@ impl Game {
         let bumpers = courses[0].bumpers.len();
         let movers = courses[0].movers.len();
         let gates = courses[0].gates.len();
+        let lights = courses.iter().map(|c| decor::string_lights(&c.turf, &c.decor)).collect();
         Game {
             state: GameState::Title,
             overlay: Overlay::None,
-            save: SaveData::load_or_default(n),
+            save: SaveData::load_or_default(n, &layout_signature(&courses)),
             courses,
             hole: 0,
             strokes: vec![0; n],
@@ -164,6 +167,7 @@ impl Game {
             gate_anim: vec![0.0; gates],
             portal_flash: 0.0,
             flag_alpha: 1.0,
+            lights,
             new_best_hole: false,
             new_best_total: false,
             demo_wait: 0.8,
@@ -773,6 +777,15 @@ pub fn shot_from_drag(start: Vec2, current: Vec2) -> Option<(Vec2, f32)> {
     Some((pull / dist, (dist / MAX_DRAG_DIST).min(1.0)))
 }
 
+/// Saves the current back buffer as PNG (opaque alpha).
+fn save_screenshot(path: &str) {
+    let mut img = get_screen_data();
+    for px in img.bytes.chunks_mut(4) {
+        px[3] = 255;
+    }
+    img.export_png(path);
+}
+
 fn window_conf() -> Conf {
     Conf {
         window_title: "SUNKEN PUTT".to_owned(),
@@ -790,6 +803,27 @@ async fn main() {
     rand::srand((macroquad::miniquad::date::now() * 1000.0) as u64);
     let mut game = Game::new();
     let mut accumulator = 0.0f32;
+    // Screenshot mode (used to document the holes): SUNKEN_PUTT_SHOT=1..9 | title | select,
+    // SUNKEN_PUTT_SHOT_PATH=out.png. Renders ~1.5 s of play, saves a PNG and exits.
+    let shot = std::env::var("SUNKEN_PUTT_SHOT").ok();
+    let shot_path = std::env::var("SUNKEN_PUTT_SHOT_PATH").unwrap_or_else(|_| "sunken_putt_shot.png".to_string());
+    match shot.as_deref() {
+        Some("title") | None => {}
+        Some("select") => game.overlay = Overlay::CourseSelect,
+        Some(n) => {
+            if let Ok(h) = n.parse::<usize>() {
+                game.load_hole(h.clamp(1, game.courses.len()) - 1);
+            }
+        }
+    }
+    let mut shot_frames = 0u32;
+    // Optional: SUNKEN_PUTT_SHOT_FIRE="deg,ratio" fires a putt at the start (to capture motion),
+    // SUNKEN_PUTT_SHOT_FRAMES sets when the capture happens (default 90 frames).
+    let fire = std::env::var("SUNKEN_PUTT_SHOT_FIRE").ok().and_then(|v| {
+        let (a, r) = v.split_once(',')?;
+        Some((a.trim().parse::<f32>().ok()?, r.trim().parse::<f32>().ok()?))
+    });
+    let capture_at = std::env::var("SUNKEN_PUTT_SHOT_FRAMES").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(90);
 
     loop {
         let frame_dt = get_frame_time().min(0.1);
@@ -812,6 +846,19 @@ async fn main() {
         }
 
         render::draw_frame(&game, &vp);
+        if shot.is_some() {
+            shot_frames += 1;
+            if shot_frames == 2 {
+                if let Some((deg, ratio)) = fire {
+                    let a = deg.to_radians();
+                    game.take_shot(vec2(a.cos(), a.sin()), ratio.clamp(0.0, 1.0));
+                }
+            }
+            if shot_frames == capture_at {
+                save_screenshot(&shot_path);
+                return;
+            }
+        }
         next_frame().await;
     }
 }

@@ -34,6 +34,7 @@ pub const FRICTION_ICE: f32 = 0.996;
 pub const SLOPE_ACCEL: f32 = 0.035;
 pub const PORTAL_RADIUS: f32 = 22.0;
 pub const GATE_HALF_THICK: f32 = 5.0;
+#[cfg(test)]
 pub const MIN_ROUTE_CLEARANCE: f32 = 25.0;
 
 pub const CANCEL_DEADZONE: f32 = 12.0;
@@ -127,9 +128,9 @@ pub fn drop_shadow() -> Color {
 // ---------------------------------------------------------------------------
 // Score labels & medals
 // ---------------------------------------------------------------------------
-pub const MEDAL_GOLD: u32 = 20;
-pub const MEDAL_SILVER: u32 = 24;
-pub const MEDAL_BRONZE: u32 = 28;
+pub const MEDAL_GOLD: u32 = 27;
+pub const MEDAL_SILVER: u32 = 31;
+pub const MEDAL_BRONZE: u32 = 35;
 
 /// Banner text for a finished hole.
 pub fn score_label(strokes: u32, par: u32) -> String {
@@ -204,10 +205,10 @@ mod tests {
 
     #[test]
     fn medals() {
-        assert_eq!(Medal::from_total(20), Medal::Gold);
-        assert_eq!(Medal::from_total(21), Medal::Silver);
-        assert_eq!(Medal::from_total(24), Medal::Silver);
-        assert_eq!(Medal::from_total(28), Medal::Bronze);
-        assert_eq!(Medal::from_total(29), Medal::None);
+        assert_eq!(Medal::from_total(27), Medal::Gold);
+        assert_eq!(Medal::from_total(28), Medal::Silver);
+        assert_eq!(Medal::from_total(31), Medal::Silver);
+        assert_eq!(Medal::from_total(35), Medal::Bronze);
+        assert_eq!(Medal::from_total(36), Medal::None);
     }
 }
